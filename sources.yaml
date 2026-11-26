@@ -15,7 +15,6 @@
 companies:
   # ── Fesztiválok ──
   - { name: "Sziget", site: "https://szigetfestival.com/hu" }
-  - { name: "VOLT Fesztivál", site: "https://volt.hu" }
   - { name: "Balaton Sound", site: "https://balatonsound.com" }
   - { name: "EFOTT", site: "https://efott.hu" }
   - { name: "Strand Fesztivál", site: "https://strandfesztival.com" }
@@ -23,9 +22,9 @@ companies:
   - { name: "FEZEN", site: "https://fezen.hu" }
   - { name: "Fishing on Orfű", site: "https://fishingonorfu.hu" }
   - { name: "Bánkitó", site: "https://bankito.hu" }
-  - { name: "Kolorádó Fesztivál", site: "https://koloradofesztival.hu" }
   - { name: "Művészetek Völgye", site: "https://muveszetekvolgye.hu" }
-  - { name: "B my Lake", site: "https://bmylake.com" }
+  - { name: "B my Lake", site: null }   # a régi domain nem él – csak LinkedInen
+  # Kikerült: VOLT (megszűnt), Kolorádó (2026-ban elmaradt, az oldala nem él)
   - { name: "Ozora Festival", site: "https://ozorafestival.eu" }
 
   # ── Koncertszervezés, booking, menedzsment ──
@@ -66,7 +65,7 @@ companies:
   - { name: "MTVA", site: null }
 
 # ─────────────────────────────────────────────────────────────
-#  Portálokon futtatott keresések (LinkedIn, Profession, Dreamjobs).
+#  Portálokon futtatott keresések (LinkedIn, Profession.hu).
 #  Minden találat átmegy a zenei szűrőn, úgyhogy általánosabb szó
 #  (pl. rendezvényszervező) is mehet ide.
 # ─────────────────────────────────────────────────────────────
