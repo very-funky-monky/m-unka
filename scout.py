@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote_plus, urljoin, urlparse, urlunparse
+from urllib.parse import quote, quote_plus, urljoin, urlparse, urlunparse
 
 import requests
 import yaml
@@ -42,8 +42,18 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/129.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "hu-HU,hu;q=0.9,en;q=0.8",
+    "Upgrade-Insecure-Requests": "1",
 }
+
+# LinkedIn nyilvános (bejelentkezés nélküli) álláskeresője. 30 napnyi hirdetést kér le.
+LINKEDIN_URL = (
+    "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+    "?keywords={q}&location=Hungary&f_TPR=r2592000&start=0"
+)
+# Ennyi egymás utáni hiba után az adott forrást a futás hátralévő részében kihagyjuk
+MAX_CONSECUTIVE_FAILS = 3
 
 # Állásoldalra mutató link felismerése (URL-ben vagy a link szövegében).
 # Szándékosan szigorú: a "csatlakozz" (pl. Artisjus-tagság, hírlevél) vagy a
@@ -105,16 +115,54 @@ class Job:
 @dataclass
 class SiteStatus:
     name: str
-    status: str            # "found" | "no_page" | "changed" | "unchanged" | "error" | "linkedin_only"
+    status: str            # "found" | "no_page" | "changed" | "unchanged" | "error" | "blocked" | "linkedin_only"
     detail: str = ""
     url: str = ""
+
+
+@dataclass
+class SourceHealth:
+    """Egy portál (LinkedIn, Profession) sikeres és sikertelen lekérései a futásban."""
+    ok: int = 0
+    fail: int = 0
+    skipped: int = 0
+    consecutive_fails: int = 0
+    errors: dict[str, int] = field(default_factory=dict)
+
+    def record_ok(self) -> None:
+        self.ok += 1
+        self.consecutive_fails = 0
+
+    def record_fail(self, err: str) -> None:
+        self.fail += 1
+        self.consecutive_fails += 1
+        self.errors[err] = self.errors.get(err, 0) + 1
+
+    @property
+    def gave_up(self) -> bool:
+        return self.ok == 0 and self.consecutive_fails >= MAX_CONSECUTIVE_FAILS
+
+    @property
+    def dead(self) -> bool:
+        return self.ok == 0 and self.fail > 0
+
+    def summary(self) -> str:
+        total = self.ok + self.fail + self.skipped
+        errs = ", ".join(f"{e} ×{n}" for e, n in sorted(self.errors.items(), key=lambda x: -x[1]))
+        if self.dead:
+            return f"egyik keresés sem sikerült ({errs}); a további {self.skipped} keresést kihagytam" if self.skipped \
+                else f"egyik keresés sem sikerült ({errs})"
+        return f"{self.fail} / {total} keresés sikertelen ({errs})"
 
 
 @dataclass
 class Report:
     jobs: list[Job] = field(default_factory=list)
     statuses: list[SiteStatus] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
+    health: dict[str, SourceHealth] = field(default_factory=dict)
+
+    def source(self, name: str) -> SourceHealth:
+        return self.health.setdefault(name, SourceHealth())
 
 
 # ─────────────────────────────── segédek ────────────────────────────────
@@ -151,12 +199,14 @@ class Fetcher:
                 time.sleep(wait)
             self._last = time.time()
             try:
-                r = self.s.get(url, timeout=25)
-                if r.status_code == 429 and attempt < retries:
-                    time.sleep(15 * (attempt + 1))
+                r = self.s.get(url, timeout=40)
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                    time.sleep(10 * (attempt + 1))
                     continue
                 r.raise_for_status()
                 return r
+            except requests.HTTPError:
+                raise  # 4xx: felesleges újrapróbálni
             except requests.RequestException:
                 if attempt == retries:
                     raise
@@ -192,6 +242,12 @@ class Filter:
 
 
 # ─────────────────────────── cégek saját oldalai ───────────────────────────
+
+def www_variant(url: str) -> str:
+    p = urlparse(url)
+    host = p.netloc[4:] if p.netloc.startswith("www.") else "www." + p.netloc
+    return urlunparse(p._replace(netloc=host))
+
 
 def same_site(a: str, b: str) -> bool:
     ha = urlparse(a).netloc.lower().removeprefix("www.")
@@ -276,10 +332,23 @@ def scan_company(company: dict, fetcher: Fetcher, flt: Filter, state: dict, repo
     if not site:
         report.statuses.append(SiteStatus(name, "linkedin_only"))
         return
-    try:
-        home = fetcher.soup(site)
-    except Exception as e:  # noqa: BLE001
-        report.statuses.append(SiteStatus(name, "error", f"a főoldal nem töltött be ({short_err(e)})", site))
+    home, err = None, None
+    for variant in (site, www_variant(site)):
+        try:
+            home = fetcher.soup(variant)
+            site = variant
+            break
+        except requests.HTTPError as e:
+            err = e
+            break  # a szerver válaszolt, a www-s változat sem fog mást mondani
+        except Exception as e:  # noqa: BLE001  (kapcsolati / SSL hiba: próbáljuk www-vel vagy nélküle)
+            err = e
+    if home is None:
+        code = err.response.status_code if isinstance(err, requests.HTTPError) and err.response is not None else None
+        if code in (401, 403, 406, 451):
+            report.statuses.append(SiteStatus(name, "blocked", "", site))
+        else:
+            report.statuses.append(SiteStatus(name, "error", f"a főoldal nem töltött be ({short_err(err)})", site))
         return
 
     nav_links = {normalize_url(urljoin(site, a["href"])) for a in home.find_all("a", href=True)}
@@ -331,12 +400,15 @@ def scan_company(company: dict, fetcher: Fetcher, flt: Filter, state: dict, repo
 # ──────────────────────────────── portálok ────────────────────────────────
 
 def scan_linkedin(query: str, fetcher: Fetcher, flt: Filter, report: Report, must_match_company: str | None = None) -> None:
-    url = (
-        "https://www.linkedin.com/jobs-api/seeMoreJobPostings/search"
-        f"?keywords={quote_plus(query)}&location=Hungary&f_TPR=r691200&start=0"
-    )
-    soup = fetcher.soup(url)
-    for card in soup.select("div.base-card, li"):
+    url = LINKEDIN_URL.format(q=quote_plus(query))
+    try:
+        soup = fetcher.soup(url)
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 400:
+            return  # a LinkedIn így jelzi, ha a keresésre nincs találat
+        raise
+    cards = soup.select("li") or soup.select("div.base-card")
+    for card in cards:
         link = card.select_one("a.base-card__full-link, a[href*='/jobs/view/']")
         title_el = card.select_one(".base-search-card__title, h3")
         if not link or not title_el:
@@ -353,10 +425,19 @@ def scan_linkedin(query: str, fetcher: Fetcher, flt: Filter, report: Report, mus
         report.jobs.append(Job(title, link["href"].split("?")[0], "LinkedIn", company, location))
 
 
-def scan_generic_portal(name: str, url_template: str, href_re: str, query: str,
+def scan_generic_portal(name: str, url_templates: list[str], href_re: str, query: str,
                         fetcher: Fetcher, flt: Filter, report: Report) -> None:
-    url = url_template.format(q=quote_plus(query))
-    soup = fetcher.soup(url)
+    # Több címformátumot is kipróbálunk; az első működő nyer
+    soup, url, last_err = None, "", None
+    for tmpl in url_templates:
+        url = tmpl.format(q=quote(query))
+        try:
+            soup = fetcher.soup(url)
+            break
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    if soup is None:
+        raise last_err  # type: ignore[misc]
     pat = re.compile(href_re)
     for a in soup.find_all("a", href=True):
         href = urljoin(url, a["href"])
@@ -389,9 +470,11 @@ def guess_company(context: str, title: str) -> str:
 
 
 PORTALS = [
-    # (név, kereső-URL sablon, állás-link mintája)
-    ("Profession.hu", "https://www.profession.hu/allasok/1,0,0,{q}", r"profession\.hu/allas/"),
-    ("Dreamjobs", "https://dreamjobs.hu/hu/allasok?search={q}", r"dreamjobs\.hu/(hu|en)/(job|allas)/"),
+    # (név, kereső-URL sablonok – sorban kipróbálva, állás-link mintája)
+    ("Profession.hu",
+     ["https://www.profession.hu/allasok/1,0,0,{q}",
+      "https://www.profession.hu/allasok/1,0,0,{q}%401"],
+     r"profession\.hu/allas/"),
 ]
 
 
@@ -455,33 +538,48 @@ def build_email(report: Report, first_run: bool) -> tuple[str, str]:
         lst.sort(key=lambda j: (j.source.lower(), j.title.lower()))
 
     today = datetime.now(timezone.utc).strftime("%Y.%m.%d.")
+    dead = [name for name, h in report.health.items() if h.dead]
+    site_errors = [s for s in report.statuses if s.status == "error"]
+    incomplete = bool(dead)
+    warn = " – ⚠️ hiányos futás" if incomplete else ""
     if first_run:
-        subject = f"Zeneipari állások – első kör, {len(report.jobs)} hirdetés ({today})"
+        subject = f"Zeneipari állások – első kör, {len(report.jobs)} hirdetés{warn} ({today})"
     elif new:
-        subject = f"Zeneipari állások – {len(new)} új hirdetés ({today})"
+        subject = f"Zeneipari állások – {len(new)} új hirdetés{warn} ({today})"
     else:
-        subject = f"Zeneipari állások – nincs új hirdetés ({today})"
+        subject = f"Zeneipari állások – nincs új hirdetés{warn} ({today})"
 
     parts = [
         '<div style="font-family:Helvetica,Arial,sans-serif;max-width:640px;margin:0 auto;color:#111">',
         f'<h1 style="font-size:22px;margin:0 0 4px">Zeneipari állások</h1>',
         f'<div style="color:#666;font-size:13px;margin-bottom:20px">Heti összesítő · {today}</div>',
     ]
+    if incomplete:
+        parts.append(
+            '<div style="background:#fff4e5;border-left:4px solid #e8a33c;padding:10px 12px;font-size:14px;margin-bottom:16px">'
+            f"<b>Hiányos futás:</b> ezen a héten nem sikerült lekérni: {esc(', '.join(dead))}. "
+            "Az innen származó hirdetések most hiányoznak a listából – részletek a levél alján.</div>")
 
     if first_run:
         parts.append('<p style="font-size:14px;color:#444">Ez az első futás, ezért minden talált hirdetés lent szerepel. '
                      "Jövő héttől az újak külön, felül jelennek meg.</p>")
         parts.append(section("Talált hirdetések", report.jobs))
     else:
+        none_msg = ("Az elérhető forrásokban nem jelent meg új zenei hirdetés." if incomplete
+                    else "Ezen a héten nem jelent meg új zenei hirdetés.")
         parts.append(section(f"Új a múlt hét óta ({len(new)})", new) if new else
-                     '<p style="font-size:14px">Ezen a héten nem jelent meg új zenei hirdetés.</p>')
+                     f'<p style="font-size:14px">{none_msg}</p>')
         if old:
             parts.append(section(f"Továbbra is fent ({len(old)})", old, muted=True))
 
     parts.append(status_section(report))
-    if report.errors:
-        parts.append('<h3 style="font-size:14px;margin:24px 0 6px;color:#999">Hibák a futás közben</h3><ul style="color:#999;font-size:12px">'
-                     + "".join(f"<li>{esc(e)}</li>" for e in report.errors) + "</ul>")
+    problems = [(n, h) for n, h in report.health.items() if h.fail]
+    if problems or site_errors:
+        items = [f"<li><b>{esc(n)}:</b> {esc(h.summary())}</li>" for n, h in problems]
+        if site_errors:
+            items.append(f"<li><b>Cégoldalak:</b> {len(site_errors)} nem töltött be (fent ⚠️ jelöléssel)</li>")
+        parts.append('<h3 style="font-size:14px;margin:24px 0 6px;color:#999">Hibák a futás közben</h3>'
+                     f'<ul style="color:#999;font-size:12px">{"".join(items)}</ul>')
     parts.append('<p style="color:#aaa;font-size:11px;margin-top:28px">A figyelt cégeket és kulcsszavakat a repó sources.yaml fájljában tudod módosítani.</p></div>')
     return subject, "\n".join(parts)
 
@@ -500,9 +598,10 @@ def status_section(report: Report) -> str:
         "unchanged": "▫️ állásoldal üres",
         "no_page": "– nincs állásoldal",
         "linkedin_only": "– csak LinkedInen figyelve",
+        "blocked": "🔒 nem enged be robotot – portálokon figyeljük",
         "error": "⚠️ hiba",
     }
-    order = ["changed", "found", "error", "unchanged", "no_page", "linkedin_only"]
+    order = ["changed", "found", "error", "unchanged", "blocked", "no_page", "linkedin_only"]
     rows = []
     for st in sorted(report.statuses, key=lambda s: (order.index(s.status), s.name)):
         name = f'<a href="{esc(st.url)}" style="color:#444">{esc(st.name)}</a>' if st.url else esc(st.name)
@@ -546,26 +645,29 @@ def run(fetcher: Fetcher | None = None) -> tuple[str, str]:
         print(f"[cég] {company['name']}")
         scan_company(company, fetcher, flt, state, report)
 
-    for kw in cfg.get("search_keywords", []):
-        print(f"[LinkedIn] {kw}")
+    def attempt(source: str, label: str, fn) -> None:
+        h = report.source(source)
+        if h.gave_up:
+            h.skipped += 1
+            return
+        print(f"[{source}] {label}")
         try:
-            scan_linkedin(kw, fetcher, flt, report)
+            fn()
+            h.record_ok()
         except Exception as e:  # noqa: BLE001
-            report.errors.append(f"LinkedIn – „{kw}”: {short_err(e)}")
-        for name, tmpl, href_re in PORTALS:
-            print(f"[{name}] {kw}")
-            try:
-                scan_generic_portal(name, tmpl, href_re, kw, fetcher, flt, report)
-            except Exception as e:  # noqa: BLE001
-                report.errors.append(f"{name} – „{kw}”: {short_err(e)}")
+            h.record_fail(short_err(e))
+            print(f"   hiba: {short_err(e)}")
+
+    for kw in cfg.get("search_keywords", []):
+        attempt("LinkedIn", kw, lambda kw=kw: scan_linkedin(kw, fetcher, flt, report))
+        for name, tmpls, href_re in PORTALS:
+            attempt(name, kw, lambda kw=kw, n=name, t=tmpls, h=href_re:
+                    scan_generic_portal(n, t, h, kw, fetcher, flt, report))
 
     for company in cfg["companies"]:
         if company.get("linkedin", True):
-            print(f"[LinkedIn cég] {company['name']}")
-            try:
-                scan_linkedin(f'"{company["name"]}"', fetcher, flt, report, must_match_company=company["name"])
-            except Exception as e:  # noqa: BLE001
-                report.errors.append(f"LinkedIn – {company['name']}: {short_err(e)}")
+            attempt("LinkedIn", company["name"], lambda c=company:
+                    scan_linkedin(f'"{c["name"]}"', fetcher, flt, report, must_match_company=c["name"]))
 
     report.jobs = mark_new(report.jobs, state, first_run)
     subject, body = build_email(report, first_run)
